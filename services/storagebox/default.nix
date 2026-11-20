@@ -7,9 +7,14 @@
 # SFTP session exposes as "/home" ("/" itself is not readable). KeePassXC
 # opens ~/mnt/keepass/pws.kdbx directly; the keyfile stays local-only in
 # ~/Keys (second factor — never on the box).
+#
+# With hostConfig.keepassAutoUnlock, keepassxc-start also unlocks it with the
+# master password sealed once per machine by `keepassxc-seal-password`.
 {
   config,
+  lib,
   pkgs,
+  hostConfig ? {},
   ...
 }: let
   remote = "u628131-sub1@u628131.your-storagebox.de";
@@ -19,6 +24,43 @@
   # a database open, or Secret Service clients (Zed, KWallet) find no
   # collection and KeePassXC answers with its "create database" wizard
   mirror = "${config.home.homeDirectory}/.local/share/keepassxc-mirror/pws.kdbx";
+
+  autoUnlock = hostConfig.keepassAutoUnlock or false;
+  keyFile = "${config.home.homeDirectory}/Keys/keykeepxc.key";
+  # user-scoped systemd credential, bound to the TPM, the root-only host key
+  # (/var/lib/systemd/credential.secret), uid, user name and machine-id.
+  # --user refuses --with-key=tpm2 (scoping needs the host key), and the
+  # unprivileged path (varlink to systemd-creds.socket) ignores --tpm2-pcrs.
+  # Any process running as this user can decrypt it.
+  cred = "${config.xdg.configHome}/credstore.encrypted/keepassxc-pws";
+  # the host's systemd (TPM2 support, matches its credential service)
+  sysbin = ''
+    sysbin=/run/current-system/sw/bin
+    [ -x "$sysbin/systemd-creds" ] || sysbin=/usr/bin
+  '';
+
+  # verifies the password against the database before sealing it, so a typo
+  # can't end up as the login unlock
+  seal-password = pkgs.writeShellApplication {
+    name = "keepassxc-seal-password";
+    runtimeInputs = with pkgs; [coreutils keepassxc];
+    text = ''
+      ${sysbin}
+      db=${db}
+      [ -s "$db" ] || db=${mirror}
+      pw=$("$sysbin/systemd-ask-password" -n --timeout=0 "KeePassXC master password:")
+      if ! printf '%s\n' "$pw" | keepassxc-cli db-info -q -k ${keyFile} "$db" >/dev/null; then
+        echo "That doesn't unlock $db, nothing sealed." >&2
+        exit 1
+      fi
+      umask 077
+      mkdir -p "$(dirname ${cred})"
+      printf '%s' "$pw" | "$sysbin/systemd-creds" encrypt --user --with-key=host+tpm2 \
+        --name=keepassxc-pws - ${cred}.new
+      mv -f ${cred}.new ${cred}
+      echo "Sealed. KeePassXC unlocks pws at the next login."
+    '';
+  };
 
   mirror-update = pkgs.writeShellApplication {
     name = "keepass-mirror-update";
@@ -41,24 +83,39 @@
   keepassxc-start = pkgs.writeShellApplication {
     name = "keepassxc-start";
     runtimeInputs = with pkgs; [coreutils util-linux gnused];
-    text = ''
-      path=${mirror}
-      for _ in $(seq 30); do
-        if mountpoint -q ${mountDir} && [ -s ${db} ]; then path=${db}; break; fi
-        sleep 1
-      done
-      # KeePassXC reopens every previously open database that still exists;
-      # make that exactly this one, so the mirror never opens next to it
-      ini=''${XDG_CACHE_HOME:-$HOME/.cache}/keepassxc/keepassxc.ini
-      if [ -f "$ini" ]; then
-        sed -i -e "s|^LastOpenedDatabases=.*|LastOpenedDatabases=$path|" \
-          -e "s|^LastActiveDatabase=.*|LastActiveDatabase=$path|" "$ini"
-      fi
-      exec keepassxc "$path"
-    '';
+    text =
+      ''
+        path=${mirror}
+        for _ in $(seq 30); do
+          if mountpoint -q ${mountDir} && [ -s ${db} ]; then path=${db}; break; fi
+          sleep 1
+        done
+        # KeePassXC reopens every previously open database that still exists;
+        # make that exactly this one, so the mirror never opens next to it
+        ini=''${XDG_CACHE_HOME:-$HOME/.cache}/keepassxc/keepassxc.ini
+        if [ -f "$ini" ]; then
+          sed -i -e "s|^LastOpenedDatabases=.*|LastOpenedDatabases=$path|" \
+            -e "s|^LastActiveDatabase=.*|LastActiveDatabase=$path|" "$ini"
+        fi
+      ''
+      # anything short of a decrypted password (none sealed, TPM cleared,
+      # host key or machine-id changed) opens it locked, as without this.
+      # An empty --pw-stdin line would get "retry with empty password?".
+      + lib.optionalString autoUnlock ''
+        ${sysbin}
+        if [ -s ${cred} ] && [ -s ${keyFile} ] &&
+          pw=$(timeout 30 "$sysbin/systemd-creds" decrypt --user --no-ask-password ${cred} -) &&
+          [ -n "$pw" ]; then
+          exec keepassxc --pw-stdin --keyfile ${keyFile} "$path" < <(printf '%s\n' "$pw")
+        fi
+        echo "keepassxc-start: no sealed password usable, opening $path locked" >&2
+      ''
+      + ''
+        exec keepassxc "$path"
+      '';
   };
 in {
-  home.packages = [pkgs.sshfs];
+  home.packages = [pkgs.sshfs] ++ lib.optional autoUnlock seal-password;
 
   # replaces the autostart file KeePassXC writes for "Launch at system
   # startup" (leave that setting alone, it would try to rewrite this)

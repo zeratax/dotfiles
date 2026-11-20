@@ -199,6 +199,7 @@
         modules = [./profiles/desktop.nix];
         hostConfig = {
           lowEndGpu = true;
+          keepassAutoUnlock = true;
         };
       };
 
