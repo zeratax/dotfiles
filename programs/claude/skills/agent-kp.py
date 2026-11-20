@@ -11,18 +11,22 @@ one connection for the whole login. `search`, `ls` and `info` only read
 attributes and talk to KeePassXC directly.
 
 For every `run` the service shows a dialog with the entry, the command, the
-caller and the agent's reason. "Allow for 6 h" skips that dialog for the entry
-(any command) for 6 hours, for the asking session only, and lives in the
-service's memory. The caller's cwd, environment and parent processes come
-from /proc of the connecting process, or from what it says itself where /proc
-is unreadable. Every decision goes to the journal before any password is
-fetched (`journalctl --user -t agent-kp`); users can't delete or edit their
-journal entries there.
+caller and the agent's reason. "Allow <program> for this session" skips that
+dialog for 6 hours when the same session runs the same program file with that
+entry again, with any arguments whose URLs name the same hosts, and lives in
+the service's memory. Shells, interpreters, other programs that run whatever
+their arguments say, and anything outside the Nix store only get "Allow
+once". The caller's cwd, environment and parent processes come from /proc of
+the connecting process, or from what it says itself where /proc is
+unreadable. Every decision goes to the journal before any password is fetched
+(`journalctl --user -t agent-kp`); users can't delete or edit their journal
+entries there.
 
 Searching only reads entry labels and attributes (path, username, URL), never
 secrets. A password goes to the command via an env var, stdin or a 0600 tmpfs
-file, never argv, and anything the command prints has it replaced by ********.
-This keeps honest mistakes from leaking secrets; it is not a sandbox.
+file (its path can stand in the arguments as {file}), never argv, and anything
+the command prints has it replaced by ********. This keeps honest mistakes
+from leaking secrets; it is not a sandbox.
 """
 
 import argparse
@@ -53,9 +57,35 @@ DIALOG = "@dialog@"
 MASK = b"********"
 SHOWN = ("Path", "UserName", "URL")
 CALLER_ENV = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_HOST_SESSION_ID", "AI_AGENT")
-REMEMBER_HOURS = 6
+SESSION_HOURS = 6  # how long "Allow <program> for this session" holds
 TIMEOUT = 15 * 60  # for Jona's answer, in our dialog or in KeePassXC's
 NO_SERVICE = "no Secret Service on the session bus (is KeePassXC running?)"
+PLACEHOLDER = "{file}"  # in the command's arguments: the password file's path
+
+# Programs that run whatever code or command their arguments (or the project
+# they run in) give them, so allowing one for the session would allow any
+# command: "Allow once" only. Matched against the name typed and the real
+# file's name, as is and with Nix wrapper dots and trailing versions stripped
+# (sh → bash, python3.13 → python). The multi-call binaries are here because
+# env, nohup or timeout resolve to them.
+RUNS_ANYTHING = frozenset("""
+    sh bash dash zsh fish ksh mksh oksh loksh yash csh tcsh ash hush rc es nu
+    elvish xonsh pwsh osh ysh
+    python pypy perl ruby irb node nodejs deno bun lua luajit php tclsh wish
+    expect guile racket sbcl awk gawk mawk nawk R Rscript julia java jshell
+    dotnet ipython tsx zx jq gojq jaq yq sed sqlite3 duckdb emacs vi vim nvim
+    coreutils busybox toybox
+    env xargs nohup timeout nice ionice chrt taskset stdbuf setsid time watch
+    flock unshare nsenter chroot sudo doas pkexec su runuser run0 systemd-run
+    setpriv bwrap firejail strace ltrace gdb valgrind script tmux screen zellij
+    parallel find fd rg tar rsync socat ncat sshpass ssh-agent entr watchexec
+    direnv steam-run , dbus-send busctl gdbus qdbus
+    make gmake just task nix nix-shell uv uvx pip pipx poetry pytest tox nox
+    npx npm pnpm pnpx yarn bunx jest vitest mocha gem bundle rake cargo go
+    gradle mvn bazel cmake pre-commit git docker podman terraform tofu ansible
+    ansible-playbook
+    claude codex aider gemini goose opencode agent-sudo agent-kp
+""".split())
 
 
 class Fail(Exception):
@@ -134,36 +164,100 @@ def q(s):
     return s.encode("ascii", "backslashreplace").decode()
 
 
-def how_text(how):
-    via, name = how.get("via"), how.get("name")
-    if via == "stdin":
-        return "stdin"
-    if via not in ("env", "file") or not str(name).isidentifier():
+def how_text(how, argv):
+    via, name, fmt = how.get("via"), how.get("name"), how.get("format")
+    in_args = any(PLACEHOLDER in a for a in argv[1:])
+    named = isinstance(name, str) and name.isidentifier()
+    if via == "stdin" and not in_args:
+        text = "stdin"
+    elif via == "env" and named and not in_args:
+        text = f"environment variable ${name}"
+    elif via == "file" and (named or name is None and in_args):
+        where = ([f"${name}"] if named else []) + ([PLACEHOLDER] if in_args else [])
+        text = f"a temporary file ({' and '.join(where)})"
+    else:
         raise Fail("bad request: how")
-    if via == "file":
-        return f"a temporary file (${name})"
-    return f"environment variable ${name}"
+    if fmt is None:
+        return text
+    if not (isinstance(fmt, str) and "{}" in fmt):
+        raise Fail("bad request: how")
+    return f"{text}, as {q(fmt)}"
 
 
-def dialog_text(path, how, argv, reason, who):
+URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s?#]*")
+
+
+def url_hosts(argv):
+    """scheme://host:port of every scheme:// URL in the arguments, sorted.
+    Part of a session allowance, so an allowed curl can't take the password
+    elsewhere (unless the host comes without a scheme, or from a file)."""
+    hosts = set()
+    for a in argv[1:]:
+        for m in URL.finditer(a):
+            scheme, rest = m.group(0).split("://", 1)
+            hosts.add(f"{scheme}://{rest.rsplit('@', 1)[-1]}".lower())
+    return tuple(sorted(hosts))
+
+
+def program_name(path):
+    # Nix wraps programs as .name-wrapped; versions: python3.13, perl5.40.0
+    name = os.path.basename(path).lstrip(".").removesuffix("-wrapped")
+    return re.sub(r"[0-9.]+$", "", name)
+
+
+def only_once(argv0, exe, who):
+    """Why this run gets no "Allow … for this session" button, or ""."""
+    if not who["SESSION_ID"]:
+        return "no session ID to remember it for"
+    for path in (argv0, exe):
+        name = os.path.basename(path)
+        if {name, program_name(name)} & RUNS_ANYTHING or name.startswith("nixGL"):
+            return f"{q(name)} can run any command"
+    # anything else may be, or load, code the agent can change: a script, a
+    # venv's stub, node_modules/.bin
+    if not (exe.startswith("/nix/store/") and os.path.realpath(exe) == exe):
+        return f"{q(exe)} isn't in the Nix store, so it can change between runs"
+    return ""
+
+
+def program_label(exe, hosts):
+    """'curl to api.github.com +1': for the button, which adds the rest."""
+    def short(s):
+        s = re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m[0]):02x}", q(s))
+        return s if len(s) <= 40 else s[:39] + "…"
+    label = short(os.path.basename(exe))
+    if hosts:
+        label += f" to {short(hosts[0].split('://', 1)[1])}"
+        label += f" +{len(hosts) - 1}" if len(hosts) > 1 else ""
+    return label
+
+
+def dialog_text(path, how, argv, exe, hosts, reason, who, once):
     """Rich text for the dialog; everything from the agent is escaped."""
     e = html.escape
     mark = "" if who["CALLER_SOURCE"] == "proc" else " (self-reported)"
     warning = who.get("WARNING")
     if warning:
         warning = f"<b style='color:#d00'>Warning: {e(warning)}</b><br>"
-    scope = ("this session only" if who["SESSION_ID"]
-             else "every caller without a session ID")
+    if once:
+        scope = f"Only Allow once: {e(once)}."
+    else:
+        urls = (f"whose scheme:// URLs name exactly {e(', '.join(q(h) for h in hosts))}"
+                if hosts else "without a scheme:// URL")
+        scope = (f"Allow {e(program_label(exe, hosts))} for this session: no "
+                 "more dialogs for this entry when this session runs this "
+                 f"program again, with any arguments {urls} and the password "
+                 f"passed the same way, for {SESSION_HOURS} h.")
     return (
         f"<b>Use the password of</b> <tt>{e(q(path))}</tt><br>"
         f"<b>passed via:</b> {e(how)}<br><br>"
         "<b>to run:</b><pre style='white-space:pre-wrap'>"
         f"{e(' '.join(q(a) for a in argv))}</pre>"
+        f"<b>program:</b> <tt>{e(q(exe))}</tt><br>"
         f"<b>in:</b> <tt>{e(q(who['CWD']))}</tt>{mark}<br>"
         f"<b>asked by:</b> {e(label(who))}{mark}<br>{warning or ''}<br>"
         f"<b>Why:</b><br>{e(reason).replace(chr(10), '<br>')}<br><br>"
-        f"<i>Allow for {REMEMBER_HOURS} h: no more dialogs for this entry, "
-        f"whatever the command, for {scope}.</i>"
+        f"<i>{scope}</i>"
     )
 
 
@@ -181,13 +275,19 @@ def client_gone(sock):
     return bool(gone.poll(0))
 
 
-def ask(text, sock):
-    """Show the dialog: (once|6h|deny|withdrawn|timed out|failed, detail)."""
+def ask(text, program, sock):
+    """Show the dialog: (once|session|deny|withdrawn|timed out|failed,
+    detail). "session" is only offered with a program name for its button."""
     if client_gone(sock):
         return "withdrawn", ""
+    answers = ("once", "deny") + (("session",) if program else ())
+    # in the environment: Qt would take an argument like -reverse as its own
+    env = {k: v for k, v in os.environ.items() if k != "AGENT_KP_PROGRAM"}
+    if program:
+        env["AGENT_KP_PROGRAM"] = program
     try:
         proc = subprocess.Popen(
-            [DIALOG, str(REMEMBER_HOURS)], stdin=subprocess.PIPE,
+            [DIALOG], stdin=subprocess.PIPE, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, process_group=0)
     except OSError as e:
         return "failed", str(e)
@@ -205,8 +305,7 @@ def ask(text, sock):
             proc.communicate()
             return ("withdrawn" if left else "timed out"), ""
     answer = out.decode(errors="replace").rstrip("\n")
-    if proc.returncode == 0 and out.count(b"\n") == 1 and answer in (
-            "once", f"{REMEMBER_HOURS}h", "deny"):
+    if proc.returncode == 0 and out.count(b"\n") == 1 and answer in answers:
         return answer, ""
     err = err.decode(errors="replace").strip().splitlines()
     return "failed", (err[-1] if err else f"exit status {proc.returncode}, printed {out[:40]!r}")[:200]
@@ -291,7 +390,7 @@ def utf8(s):
     return s.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
 
 
-def audit(decision, who, path="", argv=(), exe="", how="", reason=""):
+def audit(decision, who, path="", argv=(), exe="", how="", reason="", hosts=()):
     """One journal entry per decision, before any password is fetched."""
     command = " ".join(q(a) for a in argv)
     lines = [f"{decision}: {path}" if path else decision]
@@ -306,7 +405,8 @@ def audit(decision, who, path="", argv=(), exe="", how="", reason=""):
         lines.append(f"why: {reason}")
     fields = {
         "KP_DECISION": decision, "KP_ENTRY": path, "KP_COMMAND": command,
-        "KP_EXE": exe, "KP_HOW": how, "KP_REASON": reason,
+        "KP_EXE": exe, "KP_HOSTS": " ".join(hosts), "KP_HOW": how,
+        "KP_REASON": reason,
         **{f"KP_{k}": v for k, v in who.items()},
     }
     try:
@@ -346,19 +446,20 @@ def run_request(req):
         raise Fail("bad request")
     if not all(isinstance(v, str) for v in vals + argv):
         raise Fail("bad request")
-    return (*vals, argv, how_text(req["how"]))
+    return (*vals, argv, how_text(req["how"], argv))
 
 
 class Service:
     """`agent-kp serve`: one D-Bus connection for the whole login, so
-    KeePassXC's "Remember" sticks, and the 6 h approvals in memory."""
+    KeePassXC's "Remember" sticks, and the session approvals in memory."""
 
     def __init__(self, conn):
         self.conn = conn
         self.dbus_lock = threading.Lock()  # one connection, used by one at a time
         self.dialog_lock = threading.Lock()  # one dialog at a time, others wait
-        # {(item path, session id): expiry in uptime()}; the D-Bus path names
-        # the collection too, as UUIDs are only unique per database
+        # {(item path, session id, program's real path, url_hosts(),
+        # how_text()): expiry in uptime()}; the D-Bus path names the
+        # collection too, as UUIDs are only unique per database
         self.allowed = {}
 
     @contextlib.contextmanager
@@ -401,35 +502,36 @@ class Service:
 
     def forget(self, who):
         self.allowed.clear()
-        audit("forgot all remembered entries", who)
+        audit("forgot all programs allowed for a session", who)
         return {"ok": True}
 
-    def remembered(self, key, log):
-        until = self.allowed.get(key, 0)
+    def remembered(self, key, program, log):
+        until = self.allowed.get(key, 0) if program else 0
         if until <= uptime():
             return None
-        log(f"allowed, remembered until {hhmm(until)}")
-        return f"allowed for this session until {hhmm(until)}, no dialog"
+        log(f"allowed, {program} remembered for this session until {hhmm(until)}")
+        return f"{program} allowed for this session until {hhmm(until)}, no dialog"
 
-    def approve(self, key, text, sock, log):
-        """A note for the agent once allowed, None if the client left."""
-        note = self.remembered(key, log)
+    def approve(self, key, program, text, sock, log):
+        """A note for the agent once allowed, None if the client left.
+        Without a program name only "Allow once" is offered."""
+        note = self.remembered(key, program, log)
         if note:
             return note
         with self.dialog_lock:
             # it may have been allowed for this session while we waited
-            note = self.remembered(key, log)
+            note = self.remembered(key, program, log)
             if note:
                 return note
-            answer, detail = ask(text, sock)
+            answer, detail = ask(text, program, sock)
             if answer == "once":
                 log("allowed once")
                 return ""
-            if answer == f"{REMEMBER_HOURS}h":
-                until = uptime() + REMEMBER_HOURS * 3600
-                log(f"allowed for {REMEMBER_HOURS} h, until {hhmm(until)}")
+            if answer == "session":
+                until = uptime() + SESSION_HOURS * 3600
+                log(f"allowed {program} for this session, until {hhmm(until)}")
                 self.allowed[key] = until
-                return f"allowed for this session until {hhmm(until)}"
+                return f"{program} allowed for this session until {hhmm(until)}"
             if answer == "withdrawn":
                 log("withdrawn")
                 return None
@@ -448,11 +550,16 @@ class Service:
             item, a = find_one(conn, entry)
         path = a["Path"]
 
-        def log(decision):
-            audit(decision, who, path, argv, exe, how, reason)
+        hosts = url_hosts(argv)
 
-        text = dialog_text(path, how, [exe] + argv[1:], reason, who)
-        note = self.approve((item.item_path, who["SESSION_ID"]), text, sock, log)
+        def log(decision):
+            audit(decision, who, path, argv, exe, how, reason, hosts)
+
+        once = only_once(argv[0], exe, who)
+        program = "" if once else program_label(exe, hosts)
+        text = dialog_text(path, how, argv, exe, hosts, reason, who, once)
+        key = (item.item_path, who["SESSION_ID"], exe, hosts, how)
+        note = self.approve(key, program, text, sock, log)
         if note is None:
             return None
         # it may have queued behind another dialog and been cancelled since
@@ -491,7 +598,7 @@ def serve(args):
     while True:
         try:
             sock, _ = listener.accept()
-        except OSError as e:  # e.g. out of fds; keep the 6 h memory
+        except OSError as e:  # e.g. out of fds; keep the remembered approvals
             print(f"agent-kp: accept: {e}", file=sys.stderr)
             time.sleep(1)
             continue
@@ -562,29 +669,45 @@ def cmd_run(args):
     for var in (args.file, args.env):
         if var and not var.isidentifier():
             raise Fail(f"run: bad variable name {var}")
-    via = "stdin" if args.stdin else "file" if args.file else "env"
+    in_args = any(PLACEHOLDER in a for a in argv[1:])
+    if in_args and (args.stdin or args.env):
+        raise Fail(f"run: {PLACEHOLDER} passes the password in a file, "
+                   "drop --stdin/--env")
+    if args.format is not None and "{}" not in args.format:
+        raise Fail("run: --format needs {} where the password goes")
+    via = "stdin" if args.stdin else "file" if args.file or in_args else "env"
+    name = {"env": args.env or "SECRET", "file": args.file}.get(via)
+    exe = os.path.realpath(prog)
     resp = request({
         "cmd": "run", "entry": args.entry, "argv": argv,
-        "how": {"via": via, "name": args.file or args.env},
-        "exe": os.path.realpath(prog), "reason": args.reason,
+        "how": {"via": via, "name": name, "format": args.format},
+        "exe": exe, "reason": args.reason,
     })
     secret = base64.b64decode(resp["secret"])
+    value = secret
+    if args.format is not None:
+        value = os.fsencode(args.format).replace(b"{}", secret)
 
     env = dict(os.environ)
     stdin = None
-    tmp = None
+    tmp = proc = None
+    # so a kill or hangup also runs the finally below and removes the file
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda signum, _: sys.exit(128 + signum))
     try:
-        if args.stdin:
+        if via == "stdin":
             stdin = subprocess.PIPE
-        elif args.file:
+        elif via == "file":
             fd, tmp = tempfile.mkstemp(
                 prefix="agent-kp.", dir=os.environ["XDG_RUNTIME_DIR"])
             with os.fdopen(fd, "wb") as f:
-                f.write(secret)
-            env[args.file] = tmp
+                f.write(value)
+            if name:
+                env[name] = tmp
+            argv = argv[:1] + [a.replace(PLACEHOLDER, tmp) for a in argv[1:]]
         else:
             try:
-                env[args.env] = secret.decode()
+                env[name] = value.decode()
             except UnicodeDecodeError:  # its message would name a byte of it
                 raise Fail("the password isn't UTF-8, use --stdin or --file") from None
         proc = subprocess.Popen(
@@ -597,9 +720,9 @@ def cmd_run(args):
         ]
         for t in threads:
             t.start()
-        if args.stdin:
+        if via == "stdin":
             try:
-                proc.stdin.write(secret + b"\n")
+                proc.stdin.write(value + b"\n")
                 proc.stdin.close()
             except BrokenPipeError:
                 pass
@@ -608,6 +731,8 @@ def cmd_run(args):
             t.join()
         return rc
     finally:
+        if proc and proc.poll() is None:  # leaving early, on a signal
+            proc.terminate()
         if tmp:
             os.unlink(tmp)
 
@@ -633,15 +758,20 @@ def main():
     s.add_argument("--entry", required=True, help="full path, title or UUID")
     s.add_argument("--reason", required=True, help="why, shown to Jona")
     how = s.add_mutually_exclusive_group()
-    how.add_argument("--env", metavar="NAME", default="SECRET",
-                     help="export it as $NAME (default: SECRET)")
+    how.add_argument("--env", metavar="NAME",
+                     help="export it as $NAME (the default, as $SECRET)")
     how.add_argument("--stdin", action="store_true",
                      help="feed it (plus newline) on stdin")
     how.add_argument("--file", metavar="NAME",
-                     help="0600 tmpfs file, its path exported as $NAME")
+                     help="0600 tmpfs file, its path exported as $NAME; "
+                     f"{PLACEHOLDER} in the command's arguments is replaced "
+                     "by that path, and alone implies a file")
+    s.add_argument("--format", metavar="TEMPLATE",
+                   help="pass TEMPLATE with every {} replaced by the password, "
+                   "e.g. 'Authorization: Bearer {}'")
     s.add_argument("command", nargs=argparse.REMAINDER)
-    sub.add_parser("forget", help="drop all entries allowed for "
-                   f"{REMEMBER_HOURS} h, so every run asks again")
+    sub.add_parser("forget", help="drop every program allowed for a "
+                   "session, so every run asks again")
     s = sub.add_parser("serve", help="the service behind run and forget "
                        "(systemd starts it)")
     s.add_argument("--socket", metavar="PATH",

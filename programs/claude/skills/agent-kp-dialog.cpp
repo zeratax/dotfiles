@@ -1,6 +1,9 @@
 // agent-kp's approval dialog. Shows the rich text on stdin (built and escaped
-// by agent-kp) and prints the answer: once, <HOURS>h or deny. No answer, or
-// anything else, means the dialog failed, not that Jona denied.
+// by agent-kp) and prints the answer: once, session or deny. Given a program
+// label in $AGENT_KP_PROGRAM (not argv, where Qt takes options like -reverse),
+// it also offers "Allow <label> for this session"; without one, only "Allow
+// once". No answer, or anything else, means the dialog failed, not that Jona
+// denied.
 #include <QApplication>
 #include <QFile>
 #include <QMessageBox>
@@ -10,11 +13,10 @@
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
-    bool ok = false;
-    const int hours = argc == 2 ? QString::fromLocal8Bit(argv[1]).toInt(&ok) : 0;
+    const QString program = qEnvironmentVariable("AGENT_KP_PROGRAM");
     QFile in;
-    if (!ok || hours <= 0 || !in.open(stdin, QIODevice::ReadOnly)) {
-        std::fputs("usage: agent-kp-dialog HOURS < text.html\n", stderr);
+    if (argc != 1 || !in.open(stdin, QIODevice::ReadOnly)) {
+        std::fputs("usage: [AGENT_KP_PROGRAM=label] agent-kp-dialog < text.html\n", stderr);
         return 2;
     }
 
@@ -22,8 +24,13 @@ int main(int argc, char *argv[])
                     QString::fromUtf8(in.readAll()));
     box.setTextFormat(Qt::RichText);
     auto *once = box.addButton("Allow once", QMessageBox::YesRole);
-    auto *timed = box.addButton(QString("Allow for %1 h").arg(hours),
-                                QMessageBox::AcceptRole);
+    QPushButton *session = nullptr;
+    if (!program.isEmpty()) {
+        // a lone & would mark a shortcut key
+        session = box.addButton(
+            QString("Allow %1 for this session").arg(QString(program).replace("&", "&&")),
+            QMessageBox::AcceptRole);
+    }
     auto *deny = box.addButton("Deny", QMessageBox::RejectRole);
     box.setDefaultButton(deny);
     box.setEscapeButton(deny);
@@ -33,8 +40,8 @@ int main(int argc, char *argv[])
     const auto *clicked = box.clickedButton();
     if (clicked == once)
         std::puts("once");
-    else if (clicked == timed)
-        std::printf("%dh\n", hours);
+    else if (session && clicked == session)
+        std::puts("session");
     else
         std::puts("deny");
     return 0;

@@ -14,14 +14,32 @@ description: Find entries in Jona's KeePassXC database and use their passwords i
   directly.
 - If the database is locked, KeePassXC asks Jona to unlock it (face auth or
   password, its own prompt).
-- Each `run` shows Jona a dialog with the entry, the command, your session,
-  the cwd and your reason. The service reads your session and cwd from
-  `/proc` of the `agent-kp` process. KeePassXC may confirm the access in its
-  own prompt as well, but its "Remember" now holds until the service stops.
-- If he picks **Allow for 6 h**, later `run`s on that entry **from your
-  session** (`CLAUDE_CODE_SESSION_ID`) skip the dialog, whatever the command,
-  for 6 hours or until the service stops. Other sessions still ask. `agent-kp`
-  then prints `allowed for this session until HH:MM, no dialog` to stderr.
+- Each `run` shows Jona a dialog with the entry, the command, the program
+  file it resolves to, your session, the cwd and your reason. The service
+  reads your session and cwd from `/proc` of the `agent-kp` process.
+  KeePassXC may confirm the access in its own prompt as well, but its
+  "Remember" now holds until the service stops.
+- If he picks **Allow `<program>` for this session** (with URLs in the
+  command: **Allow curl to api.example.com …**), later `run`s on that entry
+  **from your session** (`CLAUDE_CODE_SESSION_ID`) skip the dialog when they
+  run the same program file, with the password passed the same way (option
+  and `--format`) and any arguments whose `scheme://` URLs name exactly the
+  same `scheme://host:port`s, for 6 hours or until the service stops.
+  Anything else asks again. `agent-kp` then prints `<program> allowed for this
+  session until HH:MM, no dialog` to stderr. Always write URLs with their
+  scheme: a host without one isn't seen, so the dialog can't name it.
+- **Some runs only get "Allow once"**, because the command could be anything:
+  - shells, interpreters and command runners: `sh`, `bash`, `python*`,
+    `perl`, `node`, `jq`, `sed`, `env`, `xargs`, `timeout`, `nix`, `uv`,
+    `make`, `find`, `pytest`, `npm`, `git` (hooks), `docker`, … (anything
+    that runs what its arguments or the project say). That includes
+    coreutils: `cat`, `base64`, … are one multi-call binary with `env`.
+  - programs outside the Nix store (a script you wrote, `.venv/bin/…`,
+    `node_modules/.bin/…`): their code can change between runs.
+  - runs without a session ID.
+
+  So call the Nix-installed CLI directly, with `{file}` and `--format` below
+  instead of a `sh -c` wrapper, and repeated runs need one approval.
 - Every `run` and `forget` lands in the journal with your session (title and
   ID), the command, the cwd and your reason: `journalctl --user -t agent-kp`
   (`-o verbose` for all `KP_*` fields). Service errors:
@@ -58,11 +76,31 @@ agent-kp run --entry "/Servers/registry" --stdin \
 
 # as a file; $NAME holds the path, deleted afterwards
 agent-kp run --entry "/Servers/db" --file PGPASSFILE --reason "…" -- psql -h db …
+
+# the file's path as an argument: every {file} after the program is replaced
+# by it; --format wraps the password first (every {} becomes the password)
+agent-kp run --entry "/Work/GitHub" --format 'Authorization: Bearer {}' \
+  --reason "Read my GitHub profile via the API" -- \
+  curl -fsS -H @{file} https://api.github.com/user
 ```
 
-The variable only exists inside the command. To use it in an argument, let a
-shell expand it there, in single quotes so your own shell doesn't:
-`-- sh -c 'curl -fsS -H "Authorization: Bearer $SECRET" https://…'`.
+`--format` works with `--env`, `--stdin` and files alike, e.g.
+`--stdin --format 'jona:{}'` for a tool that wants `user:password` on stdin.
+It does no quoting or escaping, so use it for a header line or a plain value,
+not for JSON, netrc or config files, which break on `"`, `\` or spaces in the
+password. `curl -H @{file}` needs the full header line, so always pair it
+with `--format 'Header-Name: …{}'`; a bare password there is silently dropped.
+`{file}` alone implies a file (combine it with `--file NAME` if the tool also
+wants the path in a variable); it can't be mixed with `--env` or `--stdin`.
+The file has no trailing newline; `--stdin` adds one.
+
+The variable only exists inside the command. **Don't expand it into an
+argument with `sh -c '… $SECRET …'`**: that puts the password into the
+child's argv, which is world-readable in `/proc`, and a shell only gets "Allow
+once" anyway. Look for the tool's file, stdin or env option: a file path
+argument (`curl -H @file`, `--password-file`) takes `{file}`, a `*_FILE`
+variable takes `--file NAME`, `--password-stdin` takes `--stdin`. If the tool
+only takes the password as an argument, ask Jona.
 
 Only the entry's **Password** field is available. Protected custom attributes
 are not exposed over Secret Service. Ask Jona if you need one.
@@ -72,10 +110,16 @@ are not exposed over Secret Service. Ask Jona if you need one.
 - **Run every `run` call with `run_in_background: true`** (it waits for Jona's
   approval), and `search`/`ls`/`info` too if the DB may be locked. Tell him a
   dialog may be waiting. Don't poll; you'll be notified.
-- **A remembered entry is still Jona's call per use.** Give the same honest
-  reason and take the same care. Never talk to `agent-kp.sock` yourself, and
-  don't stop, restart or reconfigure the `agent-kp` service or socket.
-  `agent-kp forget` drops every remembered entry; run it when Jona asks.
+- **A program allowed for the session is still Jona's call per use.** Give
+  the same honest reason and take the same care: the allowance covers any
+  arguments, so don't use a program's escape hatches to run other commands
+  (`ssh -o ProxyCommand=…`, `psql -c '\! …'`, `gh` aliases and extensions,
+  `curl -K`), don't send the password to hosts the dialog didn't name, and
+  don't route runs through a wrapper script, symlink, `LD_PRELOAD` or similar
+  environment to get around "Allow once". Never talk to `agent-kp.sock`
+  yourself, and don't stop, restart or reconfigure the `agent-kp` service or
+  socket. `agent-kp forget` drops every allowed program; run it when Jona
+  asks.
 - Don't unset or change the `CLAUDE_CODE_*` / `AI_AGENT` variables for
   `agent-kp`: they're how the log and the dialog name your session.
 - **Never make the password visible**: no `echo $SECRET`, `env`, `printenv`,
@@ -83,9 +127,9 @@ are not exposed over Secret Service. Ask Jona if you need one.
   it into files that outlive the command. Masking is a safety net, not
   permission. It misses encoded forms (base64, URL-encoded, hashed) and short
   passwords.
-- **Never put the password into argv** (`--password=$SECRET` expanded by your
-  own shell): argv is world-readable in `/proc`. Expanding it inside
-  `sh -c '…'` is fine when the tool has no env/stdin/file option.
+- **Never put the password into argv**, neither expanded by your own shell
+  (`--password=$SECRET`) nor by a `sh -c '…'` inside the command: argv is
+  world-readable in `/proc`.
 - Don't use `secret-tool`, `keepassxc-cli` or raw D-Bus calls to read
   passwords. They would print them into your context.
 - **The reason is for Jona**: what the command does with the password. Exit
