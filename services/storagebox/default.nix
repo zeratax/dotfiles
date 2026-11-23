@@ -9,7 +9,8 @@
 # ~/Keys (second factor — never on the box).
 #
 # With hostConfig.keepassAutoUnlock, keepassxc-start also unlocks it with the
-# master password sealed once per machine by `keepassxc-seal-password`.
+# master password that nixos-config's keepassxc-unlock service (root) hands
+# out once per login; `sudo keepassxc-seal` stores it there.
 {
   config,
   lib,
@@ -27,40 +28,43 @@
 
   autoUnlock = hostConfig.keepassAutoUnlock or false;
   keyFile = "${config.home.homeDirectory}/Keys/keykeepxc.key";
-  # user-scoped systemd credential, bound to the TPM, the root-only host key
-  # (/var/lib/systemd/credential.secret), uid, user name and machine-id.
-  # --user refuses --with-key=tpm2 (scoping needs the host key), and the
-  # unprivileged path (varlink to systemd-creds.socket) ignores --tpm2-pcrs.
-  # Any process running as this user can decrypt it.
-  cred = "${config.xdg.configHome}/credstore.encrypted/keepassxc-pws";
-  # the host's systemd (TPM2 support, matches its credential service)
-  sysbin = ''
-    sysbin=/run/current-system/sw/bin
-    [ -x "$sysbin/systemd-creds" ] || sysbin=/usr/bin
-  '';
+  unlockSocket = "/run/keepassxc-unlock.sock";
+  keepassxc = lib.getExe pkgs.keepassxc;
+  # keepassxc-unlock only sends the password to the KeePassXC binary its own
+  # system config pins (nixos-config: modules/keepassxc-unlock)
+  systemKeepassxc = "/run/current-system/sw/bin/keepassxc";
 
-  # verifies the password against the database before sealing it, so a typo
-  # can't end up as the login unlock
-  seal-password = pkgs.writeShellApplication {
-    name = "keepassxc-seal-password";
-    runtimeInputs = with pkgs; [coreutils keepassxc];
-    text = ''
-      ${sysbin}
-      db=${db}
-      [ -s "$db" ] || db=${mirror}
-      pw=$("$sysbin/systemd-ask-password" -n --timeout=0 "KeePassXC master password:")
-      if ! printf '%s\n' "$pw" | keepassxc-cli db-info -q -k ${keyFile} "$db" >/dev/null; then
-        echo "That doesn't unlock $db, nothing sealed." >&2
-        exit 1
-      fi
-      umask 077
-      mkdir -p "$(dirname ${cred})"
-      printf '%s' "$pw" | "$sysbin/systemd-creds" encrypt --user --with-key=host+tpm2 \
-        --name=keepassxc-pws - ${cred}.new
-      mv -f ${cred}.new ${cred}
-      echo "Sealed. KeePassXC unlocks pws at the next login."
-    '';
-  };
+  # keepassxc-start's last step with keepassxc-unlock (nixos-config, root):
+  # reads its one status line and on "ok" execs KeePassXC with the
+  # connection as stdin. Root sends the password only once this process is
+  # KeePassXC and non-dumpable, so the password never passes through here.
+  # Anything else opens the database locked.
+  exec-keepassxc = pkgs.writers.writePython3 "exec-keepassxc" {flakeIgnore = ["E501"];} ''
+    import os
+    import socket
+    import sys
+
+    keepassxc, keyfile, path, sock = sys.argv[1:]
+    status = b""
+    try:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.settimeout(60)
+        conn.connect(sock)
+        while not status.endswith(b"\n") and len(status) < 512:
+            byte = conn.recv(1)
+            if not byte:
+                break
+            status += byte
+        if status == b"ok\n":
+            conn.setblocking(True)  # KeePassXC reads stdin with plain read()
+            os.dup2(conn.fileno(), 0)
+            os.execv(keepassxc, [keepassxc, "--pw-stdin", "--keyfile", keyfile, path])
+    except OSError as e:
+        status = str(e).encode()
+    said = status.decode(errors="replace").strip() or "nothing"
+    print(f"keepassxc-start: keepassxc-unlock said {said}, opening {path} locked", file=sys.stderr)
+    os.execv(keepassxc, [keepassxc, path])
+  '';
 
   mirror-update = pkgs.writeShellApplication {
     name = "keepass-mirror-update";
@@ -98,24 +102,19 @@
             -e "s|^LastActiveDatabase=.*|LastActiveDatabase=$path|" "$ini"
         fi
       ''
-      # anything short of a decrypted password (none sealed, TPM cleared,
-      # host key or machine-id changed) opens it locked, as without this.
-      # An empty --pw-stdin line would get "retry with empty password?".
+      # last, so the login window is used by the real start (see exec-keepassxc)
       + lib.optionalString autoUnlock ''
-        ${sysbin}
-        if [ -s ${cred} ] && [ -s ${keyFile} ] &&
-          pw=$(timeout 30 "$sysbin/systemd-creds" decrypt --user --no-ask-password ${cred} -) &&
-          [ -n "$pw" ]; then
-          exec keepassxc --pw-stdin --keyfile ${keyFile} "$path" < <(printf '%s\n' "$pw")
+        if [ -S ${unlockSocket} ] && [ -x ${systemKeepassxc} ] && [ -s ${keyFile} ]; then
+          exec ${exec-keepassxc} ${systemKeepassxc} ${keyFile} "$path" ${unlockSocket}
         fi
-        echo "keepassxc-start: no sealed password usable, opening $path locked" >&2
+        echo "keepassxc-start: no ${unlockSocket}, ${systemKeepassxc} or keyfile, opening $path locked" >&2
       ''
       + ''
-        exec keepassxc "$path"
+        exec ${keepassxc} "$path"
       '';
   };
 in {
-  home.packages = [pkgs.sshfs] ++ lib.optional autoUnlock seal-password;
+  home.packages = [pkgs.sshfs];
 
   # replaces the autostart file KeePassXC writes for "Launch at system
   # startup" (leave that setting alone, it would try to rewrite this)
