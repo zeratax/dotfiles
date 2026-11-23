@@ -46,12 +46,26 @@
         --add-flags "--enable-unsafe-webgpu"
     '';
   });
+
+  # Started before KeePassXC is unlocked, its safeStorage is unavailable for
+  # the whole run: it can't decrypt its tokens and asks for a new login.
+  waitForKeepassxc = import ../../services/storagebox/wait-for-keepassxc.nix {inherit pkgs;};
+  waiting = pkg:
+    pkgs.symlinkJoin {
+      name = "claude-desktop";
+      paths = [pkg];
+      nativeBuildInputs = [pkgs.makeWrapper];
+      postBuild = ''
+        wrapProgram $out/bin/claude-desktop \
+          --run "${waitForKeepassxc}/bin/wait-for-keepassxc Claude || exit 1"
+      '';
+    };
 in {
   home.packages = [
-    (
+    (waiting (
       if config.targets.genericLinux.enable
       then wrapped
       else claude-desktop
-    )
+    ))
   ];
 }

@@ -157,7 +157,11 @@ in {
   };
 
   systemd.user.services.storagebox-keepass = {
-    Unit.Description = "sshfs mount of the Hetzner storage box (keepass sync)";
+    Unit = {
+      Description = "sshfs mount of the Hetzner storage box (keepass sync)";
+      # retries without end (see Restart*), so no start limit
+      StartLimitIntervalSec = 0;
+    };
     Service = {
       Type = "exec";
       # sshfs needs the host's setuid fusermount3: /run/wrappers/bin on
@@ -167,9 +171,13 @@ in {
       ExecStart = "${pkgs.sshfs}/bin/sshfs -f -p 23 -o reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,idmap=user,StrictHostKeyChecking=accept-new ${remote}:/home ${mountDir}";
       ExecStop = "/bin/sh -c 'fusermount3 -u ${mountDir} 2>/dev/null || fusermount -u ${mountDir}'";
       # no network-online.target in the user manager; just retry until the
-      # network is up
+      # network is up. At login DNS usually works a few seconds after the
+      # first attempt, and keepassxc-start waits for this mount, so retry
+      # fast first, then back off to 30 s for longer outages.
       Restart = "on-failure";
-      RestartSec = 15;
+      RestartSec = 1;
+      RestartSteps = 5;
+      RestartMaxDelaySec = 30;
     };
     Install.WantedBy = ["default.target"];
   };
