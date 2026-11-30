@@ -55,6 +55,12 @@
       IFS=$'\t' read -r number head title <<<"$pr"
 
       if [ -n "$number" ]; then
+        # Apply activates nixos plus the PR, which would roll back revisions
+        # that so far only exist in the checkout.
+        if [ -n "$(local_work)" ]; then
+          notify "Dotfiles update waiting" "#$number $title is ready, but the checkout has revisions that aren't on nixos. Push or rebase them first."
+          exit 0
+        fi
         summary="Dotfiles update ready"
         body="#$number $title"
       else
