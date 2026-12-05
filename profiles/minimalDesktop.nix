@@ -13,6 +13,9 @@ in {
     ../programs/zed
     ../services/dotfiles-update
   ];
+  nixpkgs.overlays = [
+    (final: prev: {keepassxc = import ../patches/keepassxc.nix prev.keepassxc;})
+  ];
   home = {
     packages = with pkgs; [
       keepassxc
