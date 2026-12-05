@@ -1,9 +1,11 @@
 # A compiled parent for one Python service that talks to KeePassXC, see
-# kp-launch.rs. In KeePassXC's access dialog, remember the service by three
-# processes: the Python interpreter, this launcher and systemd (the user
-# manager). Anyone can run the launcher, and whoever starts it can ptrace
-# its child; with systemd as the grandparent, only instances systemd
-# started match, and the launcher refuses to run in a user namespace.
+# kp-launch.rs. In KeePassXC's access dialog, remember the service by two
+# processes: the Python interpreter and this launcher. systemd (the user
+# manager) can't be a third: it holds CAP_WAKE_ALARM, so KeePassXC can't
+# read its /proc/PID/exe. That leaves a deliberate attack: anyone can run
+# the launcher, and whoever starts it can ptrace its child. The launcher
+# refuses to run in a user namespace, which shuts the easier tricks
+# (private mounts over the script, ptrace by namespace owner).
 # nixos-config builds kp-portal's launcher from this file too.
 {
   pkgs,
