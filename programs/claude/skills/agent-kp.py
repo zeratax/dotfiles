@@ -4,11 +4,12 @@ without ever seeing them.
 Talks to the running KeePassXC over the Secret Service D-Bus API, so KeePassXC
 itself does the unlocking (quick unlock: face auth or the OS password) and,
 with "Confirm when passwords are retrieved by clients", asks before handing
-out a password. KeePassXC remembers that answer per D-Bus connection only, so
-`run` and `forget` go through a user service (`agent-kp serve`, started by
-systemd on the first connection to $XDG_RUNTIME_DIR/agent-kp.sock) that holds
-one connection for the whole login. `search`, `ls` and `info` only read
-attributes and talk to KeePassXC directly.
+out a password. KeePassXC remembers that answer by the asking program, and a
+Python script is just the interpreter, so `run` and `forget` go through a user
+service (`agent-kp serve`, started by systemd on the first connection to
+$XDG_RUNTIME_DIR/agent-kp.sock) under its own compiled parent,
+agent-kp-launch, which KeePassXC is told to remember it by. `search`, `ls`
+and `info` only read attributes and talk to KeePassXC directly.
 
 For every `run` the service shows a dialog with the entry, the command, the
 caller and the agent's reason. "Allow <program> for this session" skips that
@@ -450,8 +451,8 @@ def run_request(req):
 
 
 class Service:
-    """`agent-kp serve`: one D-Bus connection for the whole login, so
-    KeePassXC's "Remember" sticks, and the session approvals in memory."""
+    """`agent-kp serve`: one D-Bus connection for the whole login and the
+    session approvals in memory."""
 
     def __init__(self, conn):
         self.conn = conn
@@ -590,6 +591,11 @@ def serve(args):
         listener.bind(args.socket)
         listener.listen()
     else:
+        # under agent-kp-launch, systemd's LISTEN_PID and LISTEN_PIDFDID
+        # name our parent; sd_listen_fds checks both
+        if os.environ.get("LISTEN_PID") == str(os.getppid()):
+            os.environ["LISTEN_PID"] = str(os.getpid())
+            os.environ.pop("LISTEN_PIDFDID", None)
         fds = daemon.listen_fds()
         if len(fds) != 1:
             raise Fail("serve: expected one socket from systemd (or --socket PATH)")

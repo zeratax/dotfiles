@@ -29,6 +29,13 @@
     }
     (builtins.replaceStrings ["@dialog@"] ["${agent-kp-dialog}/bin/agent-kp-dialog"]
       (builtins.readFile ./agent-kp.py));
+  # agent-kp's service runs under its own compiled parent, so KeePassXC can
+  # remember it as "python3 started by agent-kp-launch" (../../../pkgs/kp-launch)
+  agent-kp-launch = import ../../../pkgs/kp-launch {
+    inherit pkgs;
+    name = "agent-kp-launch";
+    argv = ["${agent-kp}/bin/agent-kp" "serve"];
+  };
   # read-only CLI for the Neato's self-hosted Vacuula server (on homeassistant)
   vacuula =
     pkgs.writers.writePython3Bin "vacuula" {
@@ -55,9 +62,10 @@ in {
   };
 
   # agent-kp's run and forget go through this service. It holds one D-Bus
-  # connection for the whole login, and KeePassXC remembers its confirmation
-  # per connection, so Jona allows agent-kp there once instead of on every run.
-  # The first connection to the socket starts it; it stops with the session.
+  # connection for the whole login. KeePassXC (patched with keepassxc#13610)
+  # remembers it by the interpreter plus agent-kp-launch, its parent; without
+  # Remember it would ask on every fetch. The first connection to the socket
+  # starts it; it stops with the session.
   systemd.user.sockets.agent-kp = {
     Unit.Description = "agent-kp: KeePass passwords for agents";
     Socket = {
@@ -74,7 +82,7 @@ in {
       PartOf = ["graphical-session.target"];
     };
     Service = {
-      ExecStart = "${agent-kp}/bin/agent-kp serve";
+      ExecStart = "${agent-kp-launch}/bin/agent-kp-launch";
       Restart = "on-failure";
     };
   };
