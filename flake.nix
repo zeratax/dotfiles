@@ -189,6 +189,7 @@
         modules = [
           ./profiles/gaming.nix
           ./services/moonshine-mic
+          ./services/obsidian-vault-watch
           ./hosts/kaine.nix
         ];
       };
