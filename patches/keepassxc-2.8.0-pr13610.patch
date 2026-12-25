@@ -1,5 +1,5 @@
 diff --git a/docs/topics/SecretService.adoc b/docs/topics/SecretService.adoc
-index 1938237fa67b3567faa8fd182013ae9a8f7d6cf1..20e3c32ec64f251df683d3683dcf9ca873571907 100644
+index 1938237fa67b3567faa8fd182013ae9a8f7d6cf1..0cda6b386fc84d881e32bed05b5639d69decbe9d 100644
 --- a/docs/topics/SecretService.adoc
 +++ b/docs/topics/SecretService.adoc
 @@ -22,22 +22,146 @@ EOF
@@ -99,7 +99,7 @@ index 1938237fa67b3567faa8fd182013ae9a8f7d6cf1..20e3c32ec64f251df683d3683dcf9ca8
 +
 +==== Narrowing a Decision With an Ancestor
 +
-+There is a way to narrow a stored decision further, and it fits one shape: an ancestor that has an executable of its own and exists to do a single job, which reaches for a secret through a general purpose tool. A compiled program of yours that calls `secret-tool` is such an ancestor. Ticking it in the **Match** column adds it to the rule, which from then on matches only clients started by it.
++There is a way to narrow a stored decision further, and it fits one shape: an ancestor that has an executable of its own and exists to do a single job, which reaches for a secret through a general purpose tool. A compiled program of yours that calls `secret-tool` is such an ancestor. Ticking it in the **Match** column adds it to the rule, which from then on matches only clients started by it. The note below **Remember** then names it as what the tool is narrowed to. The same holds for a known client whose stored rule includes such an ancestor, and its **Remember** starts checked: the rule is already narrowed, and storing more entries under it widens nothing.
 +
 +A script is not such an ancestor. Running a script executes its interpreter, so the executable of that process is `/bin/bash` or `/usr/bin/python3`, and that is what a condition on it would match — the general purpose tool again, under a different name. Which script is running appears only in the command line, which is shown in the details for you to read and is never matched on: a process can rewrite its own command line at will.
 +
@@ -1269,21 +1269,24 @@ index 059bdae22837ef1df2489900b6b70abbc96aae87..e2297df31a96653a6a31ac86611f43c1
 +so answering a prompt with Remember unchecked cannot be overruled by what the
 +database holds.
 diff --git a/src/fdosecrets/dbus/DBusClient.cpp b/src/fdosecrets/dbus/DBusClient.cpp
-index 36cb927bfecfc6fa3c7f90562e0337b8ca1e1e28..aa76085527f6b371747a4b7ddd66edfc4fc656d8 100644
+index 36cb927bfecfc6fa3c7f90562e0337b8ca1e1e28..5ef3ee385f926d8d575c8e268a9e1ce6b163b54e 100644
 --- a/src/fdosecrets/dbus/DBusClient.cpp
 +++ b/src/fdosecrets/dbus/DBusClient.cpp
-@@ -18,14 +18,53 @@
+@@ -18,14 +18,56 @@
  
  #include "DBusClient.h"
  
 +#include "core/Database.h"
 +#include "core/Entry.h"
++#include "fdosecrets/ClientAuth.h"
  #include "fdosecrets/FdoSecretsSettings.h"
  #include "fdosecrets/dbus/DBusMgr.h"
  #include "fdosecrets/objects/SessionCipher.h"
  
 +#include <QCryptographicHash>
 +#include <QFile>
++#include <QFileInfo>
++#include <QRegularExpression>
 +
 +#include <optional>
  #include <utility>
@@ -1326,30 +1329,64 @@ index 36cb927bfecfc6fa3c7f90562e0337b8ca1e1e28..aa76085527f6b371747a4b7ddd66edfc
      bool ProcInfo::operator==(const ProcInfo& other) const
      {
          return this->pid == other.pid && this->ppid == other.ppid && this->exePath == other.exePath
-@@ -71,88 +110,66 @@ namespace FdoSecrets
+@@ -71,88 +113,101 @@ namespace FdoSecrets
          return exePath;
      }
  
 -    bool DBusClient::itemKnown(const QUuid& uuid) const
-+    DBusClient::ItemKey DBusClient::itemKey(const Entry* entry)
++    namespace
      {
 -        return m_authorizedAll != AuthDecision::Undecided || m_allowed.contains(uuid) || m_allowedOnce.contains(uuid)
 -               || m_denied.contains(uuid) || m_deniedOnce.contains(uuid);
-+        const auto db = entry->database();
-+        return {db ? db->uuid() : QUuid(), entry->uuid()};
-     }
+-    }
++        // the file name a user knows the program by. Nix wraps programs in a
++        // script and renames the real binary to .NAME-wrapped, which is
++        // folded back onto NAME.
++        QString programName(const QString& exePath)
++        {
++            auto name = QFileInfo(exePath).fileName();
++            static const QRegularExpression wrapped(QStringLiteral("^\\.(.+)-wrapped$"));
++            const auto match = wrapped.match(name);
++            if (match.hasMatch()) {
++                name = match.captured(1);
++            }
++            return name;
++        }
++    } // namespace
  
 -    bool DBusClient::itemAuthorized(const QUuid& uuid) const
-+    AuthDecision DBusClient::connectionDecision(const Entry* entry) const
++    QString DBusClient::displayName() const
      {
 -        if (!FdoSecrets::settings()->confirmAccessItem()) {
 -            // everyone is authorized if this is not enabled
 -            return true;
--        }
--
++        const auto exePath = m_process.exePath();
++        if (exePath.isEmpty() || !m_process.valid) {
++            return name();
++        }
++        const auto program = programName(exePath);
++        // an interpreter or a shell says little by itself: name what runs it
++        if (isGenericClient(exePath) && m_process.hierarchy.size() > 1) {
++            const auto& parentExe = m_process.hierarchy.at(1).exePath;
++            if (!parentExe.isEmpty()) {
++                return QObject::tr("%1 via %2", "a program, and the program that started it")
++                    .arg(program, programName(parentExe));
++            }
+         }
++        return program;
++    }
+ 
 -        // check if we have catch-all decision
 -        if (m_authorizedAll == AuthDecision::Allowed) {
 -            return true;
++    DBusClient::ItemKey DBusClient::itemKey(const Entry* entry)
++    {
++        const auto db = entry->database();
++        return {db ? db->uuid() : QUuid(), entry->uuid()};
++    }
++
++    AuthDecision DBusClient::connectionDecision(const Entry* entry) const
++    {
 +        const auto key = itemKey(entry);
 +        // individual decisions, denials take precedence
 +        if (m_deniedOnce.contains(key)) {
@@ -1445,7 +1482,7 @@ index 36cb927bfecfc6fa3c7f90562e0337b8ca1e1e28..aa76085527f6b371747a4b7ddd66edfc
          m_allowed.clear();
          m_allowedOnce.clear();
          m_denied.clear();
-@@ -166,6 +183,28 @@ namespace FdoSecrets
+@@ -166,6 +221,28 @@ namespace FdoSecrets
          m_dbus->removeClient(this);
      }
  
@@ -1475,7 +1512,7 @@ index 36cb927bfecfc6fa3c7f90562e0337b8ca1e1e28..aa76085527f6b371747a4b7ddd66edfc
      DBusClient::negotiateCipher(const QString& algorithm, const QVariant& input, QVariant& output, bool& incomplete)
      {
 diff --git a/src/fdosecrets/dbus/DBusClient.h b/src/fdosecrets/dbus/DBusClient.h
-index 3d9e94d050107dc7b8f56c51172fd9dd6a6c2975..963ca674b8411f71f69712a1c3041aea245bd0c6 100644
+index 3d9e94d050107dc7b8f56c51172fd9dd6a6c2975..641cfa0874a10fdf1ffc2a8c9cd44da26bf2c973 100644
 --- a/src/fdosecrets/dbus/DBusClient.h
 +++ b/src/fdosecrets/dbus/DBusClient.h
 @@ -19,12 +19,16 @@
@@ -1503,7 +1540,21 @@ index 3d9e94d050107dc7b8f56c51172fd9dd6a6c2975..963ca674b8411f71f69712a1c3041aea
  
          DBusMgr* dbus() const;
  
-@@ -137,29 +142,39 @@ namespace FdoSecrets
+@@ -109,6 +114,13 @@ namespace FdoSecrets
+          */
+         QString name() const;
+ 
++        /**
++         * @return A short client name for notifications: the executable's file
++         * name, and for a general purpose tool also the parent it runs under.
++         * Falls back to name() when the executable is unknown or invalid.
++         */
++        QString displayName() const;
++
+         /**
+          * @return The unique DBus address of the client
+          */
+@@ -137,29 +149,39 @@ namespace FdoSecrets
          negotiateCipher(const QString& algorithm, const QVariant& input, QVariant& output, bool& incomplete);
  
          /**
@@ -1556,7 +1607,7 @@ index 3d9e94d050107dc7b8f56c51172fd9dd6a6c2975..963ca674b8411f71f69712a1c3041aea
  
          /**
           * Forget all previous authorization.
-@@ -176,13 +191,18 @@ namespace FdoSecrets
+@@ -176,13 +198,18 @@ namespace FdoSecrets
          QPointer<DBusMgr> m_dbus;
          PeerInfo m_process;
  
@@ -1618,7 +1669,7 @@ index 44b0f0361dd922db53b656b006187e8be2b801e3..d8662fa4c2ad274bda413782b5a8b932
          // when creation finishes in backend, we will already have item
          auto created = m_entryToItem.value(entry, nullptr);
 diff --git a/src/fdosecrets/objects/Item.cpp b/src/fdosecrets/objects/Item.cpp
-index b03bbaabf94bd0c1c59db2b1b900f2ab3029d820..bb4a7fcbb7165fde739764b4d74e8ac2a86f977c 100644
+index b03bbaabf94bd0c1c59db2b1b900f2ab3029d820..6b5aca5d81c656da1fe23ae2b1c423f4faf05e0f 100644
 --- a/src/fdosecrets/objects/Item.cpp
 +++ b/src/fdosecrets/objects/Item.cpp
 @@ -88,7 +88,7 @@ namespace FdoSecrets
@@ -1630,6 +1681,15 @@ index b03bbaabf94bd0c1c59db2b1b900f2ab3029d820..bb4a7fcbb7165fde739764b4d74e8ac2
          return {};
      }
  
+@@ -256,7 +256,7 @@ namespace FdoSecrets
+         if (ret.ok()) {
+             service()->plugin()->emitRequestShowNotification(
+                 tr(R"(Entry "%1" from database "%2" was used by %3)")
+-                    .arg(m_backend->title(), collection()->name(), client->name()));
++                    .arg(m_backend->title(), collection()->name(), client->displayName()));
+         }
+         return ret;
+     }
 @@ -271,7 +271,7 @@ namespace FdoSecrets
          if (ret.err()) {
              return ret;
@@ -1962,7 +2022,7 @@ index 2cfe18da14c87bca10e3e19dd058baafc4e90bed..5624480b2c266f7e7b519d49fbe19952
  
          // collections whose doUnlock was issued and whose outcome is still awaited
 diff --git a/src/fdosecrets/objects/Service.cpp b/src/fdosecrets/objects/Service.cpp
-index 616b2a8e506610e3a77fddc67995ab8d189e1536..0ae3a213987119d0d9da36e21f6ccefd5e1ef826 100644
+index 616b2a8e506610e3a77fddc67995ab8d189e1536..6398724cbda0033d46692c6e1d939edd3d843dc4 100644
 --- a/src/fdosecrets/objects/Service.cpp
 +++ b/src/fdosecrets/objects/Service.cpp
 @@ -17,6 +17,7 @@
@@ -1973,6 +2033,15 @@ index 616b2a8e506610e3a77fddc67995ab8d189e1536..0ae3a213987119d0d9da36e21f6ccefd
  #include "fdosecrets/FdoSecretsPlugin.h"
  #include "fdosecrets/FdoSecretsSettings.h"
  #include "fdosecrets/objects/Collection.h"
+@@ -440,7 +441,7 @@ namespace FdoSecrets
+         }
+         plugin()->emitRequestShowNotification(
+             tr(R"(%n Entry(s) was used by %1)", "%1 is the name of an application", secrets.size())
+-                .arg(client->name()));
++                .arg(client->displayName()));
+         return {};
+     }
+ 
 @@ -513,6 +514,26 @@ namespace FdoSecrets
          return m_sessions;
      }
@@ -2034,10 +2103,10 @@ index 3f4245fb59a16e334c35973547022cea821d3a69..a65f6593c6918e664c8ca5365a9df842
          bool doLockDatabase(DatabaseWidget* dbWidget);
          bool doCloseDatabase(DatabaseWidget* dbWidget);
 diff --git a/src/fdosecrets/widgets/AccessControlDialog.cpp b/src/fdosecrets/widgets/AccessControlDialog.cpp
-index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a849298067 100644
+index 39d0b34e50f1ce554aee057be93c8705199d8429..b7eef459a8099db7bd5c333418d7a94831b12402 100644
 --- a/src/fdosecrets/widgets/AccessControlDialog.cpp
 +++ b/src/fdosecrets/widgets/AccessControlDialog.cpp
-@@ -21,25 +21,36 @@
+@@ -21,25 +21,38 @@
  #include "ui_AccessControlDialog.h"
  
  #include "fdosecrets/dbus/DBusClient.h"
@@ -2060,7 +2129,8 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
  #include <QWindow>
  
 -#include <functional>
--
++#include <algorithm>
+ 
  AccessControlDialog::AccessControlDialog(QWindow* parent,
                                           const QList<Entry*>& entries,
 -                                         const QString& app,
@@ -2081,7 +2151,7 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
  {
      if (parent) {
          // Force the creation of the QWindow, without this windowHandle() will return nullptr
-@@ -53,150 +64,333 @@ AccessControlDialog::AccessControlDialog(QWindow* parent,
+@@ -53,150 +66,387 @@ AccessControlDialog::AccessControlDialog(QWindow* parent,
      connect(this, &QDialog::finished, this, &AccessControlDialog::dialogFinished);
  
      m_ui->setupUi(this);
@@ -2099,24 +2169,24 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
 -    m_ui->itemsTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
 -    m_ui->itemsTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
 -    m_ui->itemsTable->resizeColumnsToContents();
-+    m_ui->appLabel->setText(tr("Requested entries in “%1”:").arg(databaseName));
- 
+-
 -    // the info widget
 -    m_ui->exePathWarn->setMessageType(MessageWidget::Warning);
 -    m_ui->exePathWarn->hide();
-+    const auto hasWarning = setupClient(clientName, info);
-+    setupEntries();
-+    setupDetails(info, fingerprintChange, known);
-+    setupRemember(info, hasWarning);
- 
--    setupDetails(info);
 -
+-    setupDetails(info);
++    m_ui->appLabel->setText(tr("Requested entries in “%1”:").arg(databaseName));
+ 
 -    // the button box
 -    QString detailsButtonText = tr("Details");
 -    auto detailsButton =
 -        m_ui->buttonBox->addButton(detailsButtonText + QStringLiteral(" >>"), QDialogButtonBox::HelpRole);
 -    detailsButton->setCheckable(true);
--
++    const auto hasWarning = setupClient(clientName, info);
++    setupEntries();
++    setupDetails(info, fingerprintChange, known);
++    setupRemember(info, hasWarning);
+ 
 -    QString tooltip = QStringLiteral("<p align='justify'>%1</p>")
 -                          .arg(tr("Your decision will be remembered for the duration while both the requesting client "
 -                                  "AND KeePassXC are running."));
@@ -2285,8 +2355,14 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
 -AccessControlDialog::~AccessControlDialog() = default;
 +void AccessControlDialog::setupRemember(const FdoSecrets::PeerInfo& info, bool hasWarning)
 +{
-+    // storing a decision for a suspicious client needs an explicit opt-in
-+    m_ui->rememberCheck->setChecked(m_canPersist && !hasWarning);
++    const auto exePath = info.exePath();
++    m_genericClient = FdoSecrets::isGenericClient(exePath);
++    // storing a decision for a suspicious client needs an explicit opt-in,
++    // except for a known general purpose tool whose rule is already narrowed
++    // to the parent it runs under: that is the remedy, not the risk
++    const auto narrowedKnown = m_known.isKnown() && !m_fingerprintChanged && info.valid && m_genericClient
++                               && !narrowingParents().isEmpty();
++    m_ui->rememberCheck->setChecked(m_canPersist && (!hasWarning || narrowedKnown));
 +    m_ui->rememberCheck->setVisible(m_canPersist);
 +    connect(m_ui->rememberCheck, &QCheckBox::toggled, this, &AccessControlDialog::updateRecognition);
 +    connect(m_ui->procTree, &QTreeWidget::itemChanged, this, &AccessControlDialog::updateRecognition);
@@ -2304,11 +2380,7 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
 +        0,
 +        0,
 +        0);
-+    const auto exePath = info.exePath();
-+    m_ui->genericNote->setText(
-+        tr("General purpose tool: every use of %1 by any program gets authorized. Strongly discouraged.")
-+            .arg(QStringLiteral("<b>%1</b>").arg(QFileInfo(exePath).fileName().toHtmlEscaped())));
-+    m_genericClient = FdoSecrets::isGenericClient(exePath);
++    m_callerName = QFileInfo(exePath).fileName();
 +}
  
 -void AccessControlDialog::setupDetails(const FdoSecrets::PeerInfo& info)
@@ -2330,6 +2402,10 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
 +            storedKinds[cond.depth] << tr("content", "what a rule matches a process on");
 +            break;
 +        }
++    }
++
++    for (const auto& proc : info.hierarchy) {
++        m_procExes << proc.exePath;
 +    }
 +
      QTreeWidgetItem* item = nullptr;
@@ -2396,15 +2472,10 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
 -    m_ui->detailsContainer->hide();
 +    m_ui->procTree->header()->setMaximumSectionSize(60 * m_ui->procTree->fontMetrics().averageCharWidth());
 +    m_ui->procTree->hide();
- }
- 
--void AccessControlDialog::denyEntryClicked(const QUuid& uuid, const QModelIndex& index)
++}
++
 +bool AccessControlDialog::remembering() const
- {
--    m_decisions.insert(uuid, AuthDecision::Denied);
--    m_model->removeRow(index.row());
--    if (m_model->rowCount({}) == 0) {
--        reject();
++{
 +    return m_canPersist && m_ui->rememberCheck->isChecked();
 +}
 +
@@ -2417,7 +2488,7 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
 +        m_ui->rememberCheck->setChecked(true);
 +    } else {
 +        m_ui->rememberCheck->setChecked(m_rememberBeforeFuture);
-     }
++    }
 +    m_ui->rememberCheck->setEnabled(!coversFuture);
 +}
 +
@@ -2425,13 +2496,36 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
 +{
 +    updateRememberNotes();
 +    fitToContents();
-+}
-+
+ }
+ 
+-void AccessControlDialog::denyEntryClicked(const QUuid& uuid, const QModelIndex& index)
 +void AccessControlDialog::updateRememberNotes()
-+{
+ {
+-    m_decisions.insert(uuid, AuthDecision::Denied);
+-    m_model->removeRow(index.row());
+-    if (m_model->rowCount({}) == 0) {
+-        reject();
 +    const auto remember = remembering();
 +    m_ui->acceptChangeNote->setVisible(remember && m_fingerprintChanged);
 +    m_ui->genericNote->setVisible(remember && m_genericClient);
++    if (m_genericClient) {
++        const auto caller = QStringLiteral("<b>%1</b>").arg(m_callerName.toHtmlEscaped());
++        const auto parents = narrowingParents();
++        if (parents.isEmpty()) {
++            m_ui->genericNote->setText(
++                tr("General purpose tool: every use of %1 by any program gets authorized. Strongly discouraged.")
++                    .arg(caller));
++            m_ui->genericNote->setWarning(true);
++        } else {
++            QStringList names;
++            for (const auto& parent : parents) {
++                names << QStringLiteral("<b>%1</b>").arg(parent.toHtmlEscaped());
++            }
++            m_ui->genericNote->setText(tr("General purpose tool: only uses of %1 running under %2 get authorized.")
++                                           .arg(caller, names.join(QStringLiteral(", "))));
++            m_ui->genericNote->setWarning(false);
++        }
++    }
 +    if (m_known.isKnown()) {
 +        m_ui->recognitionNote->hide();
 +        return;
@@ -2465,6 +2559,36 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
 +        }
 +    }
 +    return depths;
++}
++
++QStringList AccessControlDialog::narrowingParents() const
++{
++    // a known client is matched by its stored rule, a new one by what is ticked
++    QSet<int> depths;
++    if (m_known.isKnown()) {
++        for (const auto& cond : m_known.rule.conditions) {
++            depths.insert(cond.depth);
++        }
++    } else {
++        depths = selectedMatchDepths();
++    }
++    auto sorted = depths.values();
++    std::sort(sorted.begin(), sorted.end());
++
++    // a parent that is a general purpose tool narrows nothing: a script run
++    // under bash has bash as its parent, whichever script it is
++    QStringList parents;
++    for (const auto depth : sorted) {
++        if (depth <= 0 || depth >= m_procExes.size()) {
++            continue;
++        }
++        const auto& exe = m_procExes.at(depth);
++        if (exe.isEmpty() || FdoSecrets::isGenericClient(exe)) {
++            continue;
++        }
++        parents << QFileInfo(exe).fileName();
+     }
++    return parents;
  }
  
  void AccessControlDialog::dialogFinished(int result)
@@ -2476,13 +2600,13 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
      switch (result) {
 -    case AllowSelected:
 -        decision = m_rememberCheck->isChecked() ? AuthDecision::Allowed : AuthDecision::AllowedOnce;
--        break;
--    case AllowAll:
--        decision = AuthDecision::Allowed;
--        futureDecision = AuthDecision::Allowed;
 +    case Allow:
 +        decision = persist ? AuthDecision::Allowed : AuthDecision::AllowedOnce;
          break;
+-    case AllowAll:
+-        decision = AuthDecision::Allowed;
+-        futureDecision = AuthDecision::Allowed;
+-        break;
 -    case DenyAll:
 -        decision = AuthDecision::Denied;
 -        futureDecision = AuthDecision::Denied;
@@ -2516,7 +2640,7 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
  }
  
  QHash<QUuid, AuthDecision> AccessControlDialog::decisions() const
-@@ -216,12 +410,12 @@ AccessControlDialog::EntryModel::EntryModel(const QList<Entry*>& entries, QObjec
+@@ -216,12 +466,12 @@ AccessControlDialog::EntryModel::EntryModel(const QList<Entry*>& entries, QObjec
  
  int AccessControlDialog::EntryModel::rowCount(const QModelIndex& parent) const
  {
@@ -2531,7 +2655,7 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
  }
  
  bool AccessControlDialog::EntryModel::isValid(const QModelIndex& index) const
-@@ -229,13 +423,37 @@ bool AccessControlDialog::EntryModel::isValid(const QModelIndex& index) const
+@@ -229,13 +479,37 @@ bool AccessControlDialog::EntryModel::isValid(const QModelIndex& index) const
      return index.isValid() && index.row() < rowCount({}) && index.column() < columnCount({});
  }
  
@@ -2570,7 +2694,7 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
      auto it = m_selected.find(entry.uuid);
      if (it == m_selected.end()) {
          m_selected.insert(entry.uuid);
-@@ -246,12 +464,28 @@ void AccessControlDialog::EntryModel::toggleCheckState(const QModelIndex& index)
+@@ -246,12 +520,28 @@ void AccessControlDialog::EntryModel::toggleCheckState(const QModelIndex& index)
      emit dataChanged(rowIdx, rowIdx, {Qt::CheckStateRole});
  }
  
@@ -2599,7 +2723,7 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
  
      switch (index.column()) {
      case 0:
-@@ -261,7 +495,7 @@ QVariant AccessControlDialog::EntryModel::data(const QModelIndex& index, int rol
+@@ -261,7 +551,7 @@ QVariant AccessControlDialog::EntryModel::data(const QModelIndex& index, int rol
          case Qt::DecorationRole:
              return entry.icon;
          case Qt::CheckStateRole:
@@ -2608,7 +2732,7 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
          default:
              return {};
          }
-@@ -272,43 +506,7 @@ QVariant AccessControlDialog::EntryModel::data(const QModelIndex& index, int rol
+@@ -272,43 +562,7 @@ QVariant AccessControlDialog::EntryModel::data(const QModelIndex& index, int rol
          default:
              return {};
          }
@@ -2653,7 +2777,7 @@ index 39d0b34e50f1ce554aee057be93c8705199d8429..89c789da70b1b5ce47737b731b3137a8
 -    return m_uuid;
 -}
 diff --git a/src/fdosecrets/widgets/AccessControlDialog.h b/src/fdosecrets/widgets/AccessControlDialog.h
-index e6c5f006eb2bb9f7fa5ddfa88ee09d227f145055..8e55be04b0adda0462684370d9e4ddbd4eaa5ef0 100644
+index e6c5f006eb2bb9f7fa5ddfa88ee09d227f145055..26240085762192279343ca6c997284245212636a 100644
 --- a/src/fdosecrets/widgets/AccessControlDialog.h
 +++ b/src/fdosecrets/widgets/AccessControlDialog.h
 @@ -21,37 +21,72 @@
@@ -2739,7 +2863,7 @@ index e6c5f006eb2bb9f7fa5ddfa88ee09d227f145055..8e55be04b0adda0462684370d9e4ddbd
  class AccessControlDialog : public QDialog
  {
      Q_OBJECT
-@@ -59,40 +94,91 @@ class AccessControlDialog : public QDialog
+@@ -59,40 +94,99 @@ class AccessControlDialog : public QDialog
  public:
      explicit AccessControlDialog(QWindow* parent,
                                   const QList<Entry*>& entries,
@@ -2818,6 +2942,10 @@ index e6c5f006eb2bb9f7fa5ddfa88ee09d227f145055..8e55be04b0adda0462684370d9e4ddbd
 +    /// Size the dialog to what it currently shows.
 +    void fitToContents();
 +    bool remembering() const;
++    /// Names of the parent processes the rule of a general purpose tool is
++    /// narrowed to: what it matches above the caller, general purpose tools
++    /// left out since they narrow nothing.
++    QStringList narrowingParents() const;
  
      QScopedPointer<Ui::AccessControlDialog> m_ui;
 -    QPointer<QCheckBox> m_rememberCheck;
@@ -2831,6 +2959,10 @@ index e6c5f006eb2bb9f7fa5ddfa88ee09d227f145055..8e55be04b0adda0462684370d9e4ddbd
 +    bool m_rememberBeforeFuture = false;
 +    // procTree row for each hierarchy depth
 +    QHash<int, QTreeWidgetItem*> m_procItems;
++    // executable path for each hierarchy depth
++    QStringList m_procExes;
++    // file name of the calling executable
++    QString m_callerName;
  };
  
 +/**
@@ -2841,7 +2973,7 @@ index e6c5f006eb2bb9f7fa5ddfa88ee09d227f145055..8e55be04b0adda0462684370d9e4ddbd
  class AccessControlDialog::EntryModel : public QAbstractTableModel
  {
      Q_OBJECT
-@@ -102,7 +188,11 @@ public:
+@@ -102,7 +196,11 @@ public:
      int rowCount(const QModelIndex& parent) const override;
      int columnCount(const QModelIndex& parent) const override;
      QVariant data(const QModelIndex& index, int role) const override;
@@ -2854,7 +2986,7 @@ index e6c5f006eb2bb9f7fa5ddfa88ee09d227f145055..8e55be04b0adda0462684370d9e4ddbd
  
  public slots:
      void toggleCheckState(const QModelIndex& index);
-@@ -123,25 +213,7 @@ private:
+@@ -123,25 +221,7 @@ private:
  
      QList<EntryData> m_entryDataList;
      QSet<QUuid> m_selected;
@@ -6785,10 +6917,10 @@ index 44d4cabeeaf711d629b2e83b2e5968aa8f0bdc73..22c2568a422e045e1c1d3d4e1dfd08e6
  if(KPXC_FEATURE_BROWSER)
 diff --git a/tests/TestFdoSecretsClientAuth.cpp b/tests/TestFdoSecretsClientAuth.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..33dd4d8c49651866358be26166d19c91740955c2
+index 0000000000000000000000000000000000000000..4178178fa98de999169780d8330bdb51df3260ad
 --- /dev/null
 +++ b/tests/TestFdoSecretsClientAuth.cpp
-@@ -0,0 +1,566 @@
+@@ -0,0 +1,588 @@
 +/*
 + *  Copyright (C) 2026 KeePassXC Team <team@keepassxc.org>
 + *
@@ -7355,12 +7487,34 @@ index 0000000000000000000000000000000000000000..33dd4d8c49651866358be26166d19c91
 +    setEntryClientDecision(entry, QUuid::createUuid(), AuthDecision::Denied);
 +    QCOMPARE(persistedDecision(entry, client), AuthDecision::Allowed);
 +}
++
++void TestFdoSecretsClientAuth::testDisplayName()
++{
++    // an interpreter is named together with what runs it
++    QCOMPARE(FakeHashClient().displayName(), QStringLiteral("python3 via zsh"));
++
++    // a program by its file name, a nix wrapper's renamed binary by its own
++    auto peer = samplePeer();
++    peer.hierarchy[0].exePath = QStringLiteral("/nix/store/abc-gh-2.107.0/bin/.gh-wrapped");
++    QCOMPARE(FakeHashClient(peer).displayName(), QStringLiteral("gh"));
++    peer.hierarchy[0].exePath = QStringLiteral("/usr/bin/kitty");
++    QCOMPARE(FakeHashClient(peer).displayName(), QStringLiteral("kitty"));
++
++    // the parent is named the same way
++    peer = samplePeer();
++    peer.hierarchy[1].exePath = QStringLiteral("/nix/store/abc-agent-kp-launch/bin/agent-kp-launch");
++    QCOMPARE(FakeHashClient(peer).displayName(), QStringLiteral("python3 via agent-kp-launch"));
++
++    // an unverified executable keeps the full description
++    peer.valid = false;
++    QCOMPARE(FakeHashClient(peer).displayName(), FakeHashClient(peer).name());
++}
 diff --git a/tests/TestFdoSecretsClientAuth.h b/tests/TestFdoSecretsClientAuth.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..3d109d400a65af42f6c46ca9720cd6efadeb8458
+index 0000000000000000000000000000000000000000..3b01842d297cab402eeccf7713556ccd0b600fc3
 --- /dev/null
 +++ b/tests/TestFdoSecretsClientAuth.h
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,55 @@
 +/*
 + *  Copyright (C) 2026 KeePassXC Team <team@keepassxc.org>
 + *
@@ -7409,6 +7563,7 @@ index 0000000000000000000000000000000000000000..3d109d400a65af42f6c46ca9720cd6ef
 +    void testResolveOverlap();
 +    void testRecordsOverlap();
 +    void testResolverDecision();
++    void testDisplayName();
 +
 +private:
 +    MockClock* m_clock = nullptr;
@@ -7416,7 +7571,7 @@ index 0000000000000000000000000000000000000000..3d109d400a65af42f6c46ca9720cd6ef
 +
 +#endif // KEEPASSXC_TESTFDOSECRETSCLIENTAUTH_H
 diff --git a/tests/gui/TestGuiFdoSecrets.cpp b/tests/gui/TestGuiFdoSecrets.cpp
-index dd1e51f4f3adbde6715567d9be7b880ce579c69c..be8d28fd57ec946839b43ee18e25db096fe18d06 100644
+index dd1e51f4f3adbde6715567d9be7b880ce579c69c..3dc24f08c192dae250d32823643e46f467c4a786 100644
 --- a/tests/gui/TestGuiFdoSecrets.cpp
 +++ b/tests/gui/TestGuiFdoSecrets.cpp
 @@ -18,16 +18,25 @@
@@ -7498,7 +7653,7 @@ index dd1e51f4f3adbde6715567d9be7b880ce579c69c..be8d28fd57ec946839b43ee18e25db09
  }
  
  void TestGuiFdoSecrets::cleanupTestCase()
-@@ -726,35 +763,976 @@ void TestGuiFdoSecrets::testServiceUnlockItems()
+@@ -726,35 +763,985 @@ void TestGuiFdoSecrets::testServiceUnlockItems()
          QSignalSpy spyPromptCompleted(prompt.data(), SIGNAL(Completed(bool, QDBusVariant)));
          VERIFY(spyPromptCompleted.isValid());
  
@@ -7948,7 +8103,16 @@ index dd1e51f4f3adbde6715567d9be7b880ce579c69c..be8d28fd57ec946839b43ee18e25db09
 +    COMPARE(levels, 3);
 +
 +    // and anchors the terminal as well by hand
++    auto genericNote = dlg->findChild<QWidget*>("genericNote");
++    VERIFY(!genericNote->property("text").toString().contains("kitty"));
++    VERIFY(genericNote->property("warning").toBool());
++    // ticking the shell narrows nothing, ticking the terminal does
++    tree->topLevelItem(0)->child(0)->setCheckState(1, Qt::Checked);
++    VERIFY(genericNote->property("warning").toBool());
++    tree->topLevelItem(0)->child(0)->setCheckState(1, Qt::Unchecked);
 +    tree->topLevelItem(0)->setCheckState(1, Qt::Checked);
++    VERIFY(genericNote->property("text").toString().contains("<b>kitty</b>"));
++    VERIFY(!genericNote->property("warning").toBool());
 +    dlg->done(AccessControlDialog::Allow);
 +    VERIFY(waitForSignal(spyPromptCompleted, 1));
 +
@@ -8496,7 +8660,7 @@ index dd1e51f4f3adbde6715567d9be7b880ce579c69c..be8d28fd57ec946839b43ee18e25db09
  {
      FdoSecrets::settings()->setConfirmAccessItem(true);
  
-@@ -764,53 +1742,82 @@ void TestGuiFdoSecrets::testServiceUnlockItemsIncludeFutureEntries()
+@@ -764,53 +1751,82 @@ void TestGuiFdoSecrets::testServiceUnlockItemsIncludeFutureEntries()
      VERIFY(coll);
      auto item = getFirstItem(coll);
      VERIFY(item);
@@ -8616,7 +8780,7 @@ index dd1e51f4f3adbde6715567d9be7b880ce579c69c..be8d28fd57ec946839b43ee18e25db09
  {
      FdoSecrets::settings()->setConfirmAccessItem(true);
  
-@@ -821,55 +1828,76 @@ void TestGuiFdoSecrets::testServiceUnlockItemsConcurrentLock()
+@@ -821,55 +1837,76 @@ void TestGuiFdoSecrets::testServiceUnlockItemsConcurrentLock()
      auto item = getFirstItem(coll);
      VERIFY(item);
  
@@ -8728,7 +8892,7 @@ index dd1e51f4f3adbde6715567d9be7b880ce579c69c..be8d28fd57ec946839b43ee18e25db09
  }
  
  void TestGuiFdoSecrets::testServiceLock()
-@@ -1480,7 +2508,7 @@ void TestGuiFdoSecrets::testItemReplaceExistingLocked()
+@@ -1480,7 +2517,7 @@ void TestGuiFdoSecrets::testItemReplaceExistingLocked()
          auto entry = itemObj->backend();
          VERIFY(entry);
          FdoSecrets::settings()->setConfirmAccessItem(true);
@@ -8737,7 +8901,7 @@ index dd1e51f4f3adbde6715567d9be7b880ce579c69c..be8d28fd57ec946839b43ee18e25db09
          DBUS_COMPARE(item->locked(), true);
      }
  
-@@ -1655,7 +2683,7 @@ void TestGuiFdoSecrets::testItemLockState()
+@@ -1655,7 +2692,7 @@ void TestGuiFdoSecrets::testItemLockState()
      }
  
      // item is unlocked if the client is authorized
@@ -8746,7 +8910,7 @@ index dd1e51f4f3adbde6715567d9be7b880ce579c69c..be8d28fd57ec946839b43ee18e25db09
      DBUS_COMPARE(item->locked(), false);
      DBUS_VERIFY(item->GetSecret(QDBusObjectPath(sess->path())));
      DBUS_VERIFY(item->SetSecret(encrypted));
-@@ -1859,6 +2887,376 @@ void TestGuiFdoSecrets::processEvents()
+@@ -1859,6 +2896,376 @@ void TestGuiFdoSecrets::processEvents()
  }
  
  // the following functions have return value, switch macros to the version supporting that
@@ -9123,7 +9287,7 @@ index dd1e51f4f3adbde6715567d9be7b880ce579c69c..be8d28fd57ec946839b43ee18e25db09
  #undef VERIFY
  #undef VERIFY2
  #undef COMPARE
-@@ -1907,6 +3305,17 @@ QSharedPointer<ItemProxy> TestGuiFdoSecrets::getFirstItem(const QSharedPointer<C
+@@ -1907,6 +3314,17 @@ QSharedPointer<ItemProxy> TestGuiFdoSecrets::getFirstItem(const QSharedPointer<C
      return getProxy<ItemProxy>(itemPaths.first());
  }
  
@@ -9141,7 +9305,7 @@ index dd1e51f4f3adbde6715567d9be7b880ce579c69c..be8d28fd57ec946839b43ee18e25db09
  QSharedPointer<ItemProxy> TestGuiFdoSecrets::createItem(const QSharedPointer<SessionProxy>& sess,
                                                          const QSharedPointer<CollectionProxy>& coll,
                                                          const QString& label,
-@@ -1965,6 +3374,36 @@ TestGuiFdoSecrets::encryptPassword(QByteArray value, QString contentType, const
+@@ -1965,6 +3383,36 @@ TestGuiFdoSecrets::encryptPassword(QByteArray value, QString contentType, const
      return m_clientCipher->encrypt(ss.unmarshal(m_plugin->dbus())).marshal();
  }
  
@@ -9178,7 +9342,7 @@ index dd1e51f4f3adbde6715567d9be7b880ce579c69c..be8d28fd57ec946839b43ee18e25db09
  bool TestGuiFdoSecrets::driveAccessControlDialog(bool remember, bool includeFutureEntries)
  {
      processEvents();
-@@ -1977,13 +3416,14 @@ bool TestGuiFdoSecrets::driveAccessControlDialog(bool remember, bool includeFutu
+@@ -1977,13 +3425,14 @@ bool TestGuiFdoSecrets::driveAccessControlDialog(bool remember, bool includeFutu
              auto rememberCheck = dlg->findChild<QCheckBox*>("rememberCheck");
              VERIFY(rememberCheck);
              rememberCheck->setChecked(remember);
