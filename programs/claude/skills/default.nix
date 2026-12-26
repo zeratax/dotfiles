@@ -1,8 +1,8 @@
 # Agent skills: root commands (agent-sudo, ./sudo.nix) and KeePass passwords
 # (agent-kp, a CLI plus a user service) ask Jona in Qt dialogs and keep his
 # passwords out of the agent's context; vacuula reads the robot vacuum's
-# self-hosted server. Only the desktop profile imports all of this; kaine
-# imports just ./sudo.nix.
+# self-hosted server; roam-session reads Pi Roam sessions on the NAS.
+# Only the desktop profile imports all of this; kaine imports just ./sudo.nix.
 {
   pkgs,
   lib,
@@ -43,6 +43,12 @@
       flakeIgnore = ["E501"];
     }
     (builtins.readFile ./vacuula.py);
+  # read-only reader for Pi Roam sessions (on the NAS, over ssh)
+  roam-session =
+    pkgs.writers.writePython3Bin "roam-session" {
+      flakeIgnore = ["E501"];
+    }
+    (builtins.readFile ./roam-session.py);
   # known-WLAN-device lists (MAC filter) on all FRITZ! APs at once
   fritz-wlan =
     pkgs.writers.writePython3Bin "fritz-wlan" {
@@ -53,12 +59,13 @@
 in {
   imports = [./sudo.nix];
 
-  home.packages = [agent-kp vacuula fritz-wlan];
+  home.packages = [agent-kp vacuula fritz-wlan roam-session];
 
   home.file = {
     ".claude/skills/keepass/SKILL.md".source = ./keepass.md;
     ".claude/skills/vacuula/SKILL.md".source = ./vacuula.md;
     ".claude/skills/fritz-wlan/SKILL.md".source = ./fritz-wlan.md;
+    ".claude/skills/roam-session/SKILL.md".source = ./roam-session.md;
   };
 
   # agent-kp's run and forget go through this service. It holds one D-Bus
