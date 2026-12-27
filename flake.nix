@@ -59,6 +59,12 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
+    # Helium browser (not in nixpkgs).
+    helium = {
+      url = "github:AlvaroParker/helium-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
     # Nix packaging for LLM agent tooling (claude-desktop & friends). Deliberately
     # no `nixpkgs.follows`: it pins its own nixpkgs for the bun2nix-based FODs, and
     # overriding that invalidates their recorded hashes.
@@ -99,6 +105,7 @@
     jj-hunk,
     noctalia,
     nirinit,
+    helium,
     llm-agents,
     nixGL,
     nixpkgs-nixgl,
@@ -141,7 +148,7 @@
         # config set here would be dropped; unfree is allowed in profiles/minimal.nix.
         pkgs = nixpkgs.legacyPackages.${system};
         extraSpecialArgs = {
-          inherit nur nixos-vscode-server mpv-prescalers neovim-config jj-starship jj-hunk noctalia nirinit llm-agents nixGL nixpkgs-nixgl userConfig hostConfig;
+          inherit nur nixos-vscode-server mpv-prescalers neovim-config jj-starship jj-hunk noctalia nirinit helium llm-agents nixGL nixpkgs-nixgl userConfig hostConfig;
           # lets services/dotfiles-update tell what this generation was built from
           dotfilesNarHash = self.narHash;
         };

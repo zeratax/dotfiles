@@ -3,6 +3,7 @@
     ./minimalDesktop.nix
     ../programs/claude/skills
     ../programs/firefox
+    ../programs/helium
     ../programs/kde-connect
     # game streaming client (host: kaine, moonshine)
     ../programs/moonlight
