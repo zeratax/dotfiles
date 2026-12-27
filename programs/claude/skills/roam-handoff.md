@@ -78,7 +78,7 @@ is and where it came from (surface path, vault path).
 Hosts, services, endpoints and vault notes involved, by name and vault-relative
 path (`projects/<p>/NOTES.md`). Credentials it will need: name them and where
 they live; never include them. Tools that exist only on surface (agent-sudo,
-agent-kp, the Claude desktop tools) and what to do instead.
+agent-kp, the Claude desktop / OpenCode tools) and what to do instead.
 
 ## Gotchas
 What cost time here and would again: errors and their causes, wrong leads.

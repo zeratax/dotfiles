@@ -261,6 +261,8 @@ def pack(a):
             generated.append(("REPO.md", tmp / "REPO.md"))
             if info["bundle"]:
                 generated.append(("repo.bundle", tmp / "repo.bundle"))
+        session = a.session or os.environ.get("CLAUDE_CODE_SESSION_ID")
+        session = session or os.environ.get("OPENCODE_SESSION_ID")
         manifest = {
             "format": FORMAT,
             "title": a.title,
@@ -270,7 +272,7 @@ def pack(a):
             "source": {
                 "harness": a.harness,
                 "host": socket.gethostname(),
-                "session": a.session or os.environ.get("CLAUDE_CODE_SESSION_ID"),
+                "session": session,
                 "cwd": os.getcwd(),
             },
             "files": [
@@ -343,8 +345,9 @@ def main():
     pk.add_argument("--out", default="~/Downloads")
     pk.add_argument("--allow", action="append", default=[], metavar="GLOB",
                     help="a files/ path the secret checks may let through (only once Jona confirmed it holds no secret)")
-    pk.add_argument("--session", help="the source session's id (default: $CLAUDE_CODE_SESSION_ID)")
-    pk.add_argument("--harness", default="claude-code")
+    pk.add_argument("--session", help="the source session's id (default: $CLAUDE_CODE_SESSION_ID or $OPENCODE_SESSION_ID)")
+    pk.add_argument("--harness",
+                    default="opencode" if os.environ.get("OPENCODE_SESSION_ID") else "claude-code")
     pk.add_argument("--copy", action="store_true", help="copy the first message for Roam to the clipboard")
     pk.add_argument("--reveal", action="store_true", help="show the zip in the file manager, ready to drag")
     pk.set_defaults(func=pack)

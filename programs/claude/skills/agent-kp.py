@@ -57,7 +57,10 @@ from systemd import daemon, journal
 DIALOG = "@dialog@"
 MASK = b"********"
 SHOWN = ("Path", "UserName", "URL")
-CALLER_ENV = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_HOST_SESSION_ID", "AI_AGENT")
+CALLER_ENV = (
+    "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_HOST_SESSION_ID",
+    "OPENCODE_SESSION_ID", "AI_AGENT",
+)
 SESSION_HOURS = 6  # how long "Allow <program> for this session" holds
 TIMEOUT = 15 * 60  # for Jona's answer, in our dialog or in KeePassXC's
 NO_SERVICE = "no Secret Service on the session bus (is KeePassXC running?)"
@@ -329,9 +332,11 @@ def caller(sock, req):
         cwd, exe, env = req.get("cwd", ""), "", req.get("env", {})
         source = "self-reported"
     env = {k: str(env.get(k, "")) for k in CALLER_ENV}
+    claude_session = env["CLAUDE_CODE_SESSION_ID"]
+    opencode_session = env["OPENCODE_SESSION_ID"]
     who = {
         "SESSION": session_title(env["CLAUDE_CODE_HOST_SESSION_ID"]),
-        "SESSION_ID": env["CLAUDE_CODE_SESSION_ID"],
+        "SESSION_ID": claude_session or opencode_session,
         "HOST_SESSION_ID": env["CLAUDE_CODE_HOST_SESSION_ID"],
         "AGENT": env["AI_AGENT"],
         "PARENTS": parents(pid),

@@ -21,7 +21,8 @@ description: Find entries in Jona's KeePassXC database and use their passwords i
   "Remember" now holds until the service stops.
 - If he picks **Allow `<program>` for this session** (with URLs in the
   command: **Allow curl to api.example.com …**), later `run`s on that entry
-  **from your session** (`CLAUDE_CODE_SESSION_ID`) skip the dialog when they
+  **from your session** (`CLAUDE_CODE_SESSION_ID` in Claude Code,
+  `OPENCODE_SESSION_ID` in OpenCode) skip the dialog when they
   run the same program file, with the password passed the same way (option
   and `--format`) and any arguments whose `scheme://` URLs name exactly the
   same `scheme://host:port`s, for 6 hours or until the service stops.
@@ -107,9 +108,10 @@ are not exposed over Secret Service. Ask Jona if you need one.
 
 ## Rules
 
-- **Run every `run` call with `run_in_background: true`** (it waits for Jona's
-  approval), and `search`/`ls`/`info` too if the DB may be locked. Tell him a
-  dialog may be waiting. Don't poll; you'll be notified.
+- **Run every `run` call in the background** (Claude Code:
+  `run_in_background: true`, OpenCode: `background: true`) because it waits
+  for Jona's approval, and `search`/`ls`/`info` too if the DB may be locked.
+  Tell him a dialog may be waiting. Don't poll; you'll be notified.
 - **A program allowed for the session is still Jona's call per use.** Give
   the same honest reason and take the same care: the allowance covers any
   arguments, so don't use a program's escape hatches to run other commands
@@ -120,8 +122,9 @@ are not exposed over Secret Service. Ask Jona if you need one.
   yourself, and don't stop, restart or reconfigure the `agent-kp` service or
   socket. `agent-kp forget` drops every allowed program; run it when Jona
   asks.
-- Don't unset or change the `CLAUDE_CODE_*` / `AI_AGENT` variables for
-  `agent-kp`: they're how the log and the dialog name your session.
+- Don't unset or change the `CLAUDE_CODE_*` / `OPENCODE_*` / `AI_AGENT`
+  variables for `agent-kp`: they're how the log and the dialog name your
+  session.
 - **Never make the password visible**: no `echo $SECRET`, `env`, `printenv`,
   `set -x`, `cat $FILE`, verbose/debug flags that dump headers, and no writing
   it into files that outlive the command. Masking is a safety net, not

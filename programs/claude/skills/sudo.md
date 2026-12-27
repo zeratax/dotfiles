@@ -29,9 +29,10 @@ can't see it.
 
 ## Rules
 
-- **Always run it with `run_in_background: true`.** It blocks until Jona
-  reacts, which can take minutes. You'll be notified when it exits; don't poll.
-  Tell him in your reply that a dialog is waiting.
+- **Always run it in the background** (Claude Code: `run_in_background: true`,
+  OpenCode: `background: true`). It blocks until Jona reacts, which can take
+  minutes. You'll be notified when it exits; don't poll. Tell him in your reply
+  that a dialog is waiting.
 - **One command per request, as specific as possible.** No `bash -c '…'`
   wrappers that hide what runs, and no `sh`/`env`/interpreter used to smuggle
   in a second command. If you really need a pipeline as root, say so in the
