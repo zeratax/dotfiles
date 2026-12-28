@@ -123,6 +123,7 @@
       gpgSshSupport = false;
       sshKeyFile = "~/.ssh/id_ed25519";
       githubUser = "ZerataX";
+      githubHttps = true; # GitHub over HTTPS with gh's login
     };
 
     workUserConfig = {

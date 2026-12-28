@@ -20,13 +20,8 @@
       notify() { notify-send -a dotfiles "$@"; }
       switch() { if command -v nhs >/dev/null; then nhs "$@"; else nh home switch "$@"; fi; }
 
-      # Over HTTPS with gh's token: a user unit has no ssh agent.
-      fetch() {
-        GIT_CONFIG_COUNT=2 \
-          GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf GIT_CONFIG_VALUE_0=git@github.com: \
-          GIT_CONFIG_KEY_1=credential.https://github.com.helper GIT_CONFIG_VALUE_1='!gh auth git-credential' \
-          jj -R "$checkout" git fetch
-      }
+      # HTTPS with gh's token comes from programs/git (githubHttps).
+      fetch() { jj -R "$checkout" git fetch; }
 
       local_work() {
         jj -R "$checkout" log --no-graph -r '(nixos@origin..@) ~ (empty() & description(exact:""))' -T 'change_id.short() ++ "\n"'
