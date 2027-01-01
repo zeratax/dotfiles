@@ -198,6 +198,7 @@
           ./profiles/gaming.nix
           ./services/moonshine-mic
           ./services/obsidian-vault-watch
+          ./services/idle-suspend
           ./hosts/kaine.nix
         ];
       };
